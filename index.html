@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Instalador de esferas Creek (Cubitt AURA Pro)</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; background: #0d0d12; color: #e8e8ee; margin: 0; padding: 16px; line-height: 1.45; }
+  h1 { font-size: 1.15rem; margin: 0 0 4px; }
+  p.sub { color: #9a9ab0; margin: 0 0 14px; font-size: .9rem; }
+  section { background: #17171f; border: 1px solid #2a2a38; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+  h2 { font-size: 1rem; margin: 0 0 10px; }
+  button { font: inherit; padding: 12px 14px; border-radius: 10px; border: 1px solid #3a3a50; background: #23233a; color: #fff; width: 100%; margin: 4px 0; }
+  button:disabled { opacity: .4; }
+  button.danger { background: #5a1230; border-color: #ff2a6d; }
+  .row { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; border-bottom: 1px solid #23232f; font-size: .92rem; }
+  .row span:last-child { text-align: right; font-variant-numeric: tabular-nums; word-break: break-all; }
+  .ok { color: #5be37d; } .bad { color: #ff6b8b; } .warn { color: #ffc24d; }
+  textarea { width: 100%; box-sizing: border-box; height: 180px; background: #0a0a0f; color: #b9f5c8; border: 1px solid #2a2a38; border-radius: 8px; font: 12px ui-monospace, monospace; padding: 8px; }
+  label { display: flex; gap: 10px; align-items: flex-start; font-size: .9rem; margin: 10px 0; }
+  input[type=checkbox] { width: 22px; height: 22px; flex: none; }
+  progress { width: 100%; height: 14px; }
+  #status { font-weight: 600; margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>Instalador de esferas Creek</h1>
+<p class="sub">Herramienta no oficial para Cubitt AURA Pro. Cierra Cubitt Pro y nRF Connect antes de conectar.</p>
+
+<section>
+  <h2>1 · Conexión</h2>
+  <div id="support"></div>
+  <button id="btnConnect">Conectar con el reloj</button>
+  <div id="status">Sin conectar</div>
+</section>
+
+<section>
+  <h2>2 · Diagnóstico (solo lectura)</h2>
+  <button id="btnDiag" disabled>Leer datos del reloj</button>
+  <div id="diag"></div>
+</section>
+
+<section>
+  <h2>3 · Instalar esfera (escribe en el reloj)</h2>
+  <input type="file" id="file" accept=".bin,application/octet-stream">
+  <div id="fileinfo"></div>
+  <label><input type="checkbox" id="chk"> Entiendo que esto es experimental, que puede fallar y que no hay método de recuperación probado para este modelo.</label>
+  <button id="btnInstall" class="danger" disabled>Instalar esfera</button>
+  <progress id="prog" value="0" max="1"></progress>
+</section>
+
+<section>
+  <h2>Registro</h2>
+  <textarea id="log" readonly></textarea>
+  <button id="btnCopy">Copiar registro</button>
+</section>
+
+<script>
+"use strict";
+const SVC = 0x0ff0;
+const CH_WRITE = "00000001-0000-1000-8000-00805f9b34fb";
+const CH_NOTIFY = "00000002-0000-1000-8000-00805f9b34fb";
+const hex = s => Uint8Array.from(s.match(/../g).map(b => parseInt(b, 16)));
+const REQ = { device: hex("c10a010100010b000000000000"), dial: hex("c13c010100160d000000000800"), mtu: hex("c11e010100220d000000000801") };
+const $ = id => document.getElementById(id);
+const toHex = b => Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
+let chW = null, chN = null, device = null, waiters = [], lastDial = null, lastDev = null, fileData = null, fileName = null, busy = false;
+
+function log(s) { const t = $("log"); t.value += new Date().toISOString().slice(11, 23) + " " + s + "\n"; t.scrollTop = t.scrollHeight; }
+function status(s, cls) { $("status").textContent = s; $("status").className = cls || ""; }
+
+function crc16(buf, start, count, crc) {
+  for (let p = start; p < start + count; p++) {
+    crc ^= buf[p] << 8;
+    for (let i = 0; i < 8; i++) crc = ((crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1) & 0xffff;
+  }
+  return crc;
+}
+function crc32(buf, start) {
+  let c, crc = 0xffffffff;
+  for (let n = start; n < buf.length; n++) {
+    c = (crc ^ buf[n]) & 0xff;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crc = (crc >>> 8) ^ c;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+const u32 = (b, p) => (b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)) >>> 0;
+const u16 = (b, p) => b[p] | (b[p + 1] << 8);
+
+// ---- protobuf (varint + bytes only)
+function proto(data) {
+  const f = {}; let p = 0;
+  const vi = () => { let n = 0, m = 1; for (let i = 0; i < 9; i++) { if (p >= data.length) throw new Error("varint truncado"); const v = data[p++]; n += (v & 127) * m; m *= 128; if (!(v & 128)) return n; } throw new Error("varint"); };
+  while (p < data.length) {
+    const tag = vi(), field = Math.floor(tag / 8), wire = tag & 7; let val;
+    if (wire === 0) val = vi();
+    else if (wire === 2) { const n = vi(); if (p + n > data.length) throw new Error("campo truncado"); val = data.slice(p, p + n); p += n; }
+    else if (wire === 1) { p += 8; continue; } else if (wire === 5) { p += 4; continue; }
+    else throw new Error("wire type");
+    (f[field] = f[field] || []).push(val);
+  }
+  return { num: k => (f[k] && typeof f[k][0] === "number") ? f[k][0] : 0, has: k => !!f[k], bytes: k => (f[k] || []).filter(v => typeof v !== "number"),
+           text: k => { const b = (f[k] || []).find(v => typeof v !== "number"); return b ? new TextDecoder().decode(b).replace(/\0.*$/, "") : ""; } };
+}
+const canonical = t => t.replace(/\0.*$/, "").replace(/\.bin$/, "");
+
+// ---- message reassembly (C1 start / C2 middle / C3 end)
+function makeAssembly() {
+  let raw = null, filt = null, prev = null;
+  const step = (pend, v) => {
+    const k = v[0];
+    if (k === 0xc1) { if (v.length < 11) return null; pend = v.slice(); }
+    else if (k === 0xc2 || k === 0xc3) { if (!pend || (pend[1] & 127) !== (v[1] & 127)) return null; const n = new Uint8Array(pend.length + v.length - 2); n.set(pend); n.set(v.subarray(2), pend.length); pend = n; }
+    else return pend;
+    const len = u32(pend, 6) + 2; if (len < 13 || len > 4098 || pend.length > len) return null; return pend;
+  };
+  const done = p => p && p.length === u32(p, 6) + 2 && crc16(p, 0, p.length - 2, 0xffff) === u16(p, p.length - 2);
+  return v => {
+    raw = step(raw, v);
+    if (!prev || toHex(prev) !== toHex(v)) filt = step(filt, v);
+    prev = v.slice();
+    const r = done(raw) ? raw : (done(filt) ? filt : null);
+    if (r) { raw = null; filt = null; }
+    return r;
+  };
+}
+
+function onNotify(ev) {
+  const v = new Uint8Array(ev.target.value.buffer.slice(ev.target.value.byteOffset, ev.target.value.byteOffset + ev.target.value.byteLength));
+  log("RX " + toHex(v));
+  for (const w of waiters.slice()) { try { w(v); } catch (e) { log("! " + e.message); } }
+}
+function waitFor(test, ms, what) {
+  return new Promise((res, rej) => {
+    const h = v => { const r = test(v); if (r !== undefined && r !== null) { cleanup(); res(r); } };
+    const t = setTimeout(() => { cleanup(); rej(new Error("Sin respuesta del reloj: " + what)); }, ms);
+    const cleanup = () => { clearTimeout(t); waiters = waiters.filter(x => x !== h); };
+    waiters.push(h);
+  });
+}
+async function send(b) { log("TX " + (b.length > 40 ? toHex(b.subarray(0, 12)) + "… (" + b.length + " B)" : toHex(b))); await chW.writeValueWithResponse(b); }
+
+async function inquiry(name) {
+  const req = REQ[name], asm = makeAssembly();
+  const p = waitFor(v => {
+    if (![0xc1, 0xc2, 0xc3].includes(v[0]) || (v[1] & 127) !== (req[1] & 127)) return null;
+    const m = asm(v); if (!m) return null;
+    if (m[4] !== req[4] || m[5] !== req[5] || !(m[1] & 128)) return null;
+    if (m[10] !== 0) throw new Error("El reloj devolvió código " + m[10] + " a " + name);
+    return m.slice(11, m.length - 2);
+  }, 8000, name);
+  await send(req);
+  return proto(await p);
+}
+
+function rows(el, list) { el.innerHTML = list.map(([k, v, c]) => `<div class="row"><span>${k}</span><span class="${c || ""}">${v}</span></div>`).join(""); }
+
+async function diagnose() {
+  const d = await inquiry("device"); lastDev = d;
+  const disp = d.bytes(19)[0] ? proto(d.bytes(19)[0]) : null;
+  const q = await inquiry("dial"); lastDial = q;
+  const m = await inquiry("mtu");
+  const entries = q.bytes(10).map(e => { const pe = proto(e); return canonical(pe.text(4)) + " (" + Math.round(pe.num(3) / 1024) + " KB)"; });
+  const free = q.num(11) - q.num(12) - q.num(13);
+  rows($("diag"), [
+    ["Modelo / firmware", d.num(1) + " / " + d.num(2) + "." + d.num(3) + "." + d.num(4)],
+    ["Plataforma (enum SDK)", d.num(6)],
+    ["Pantalla", disp ? disp.num(1) + "×" + disp.num(2) : "?"],
+    ["Color de dispositivo", d.num(21)],
+    ["Framework de esferas", q.num(3)],
+    ["Compresión", q.num(15), q.num(15) === 4 ? "ok" : "bad"],
+    ["Esferas instaladas / máximo", entries.length + " / " + q.num(18)],
+    ["Espacio total / libre", Math.round(q.num(11) / 1024) + " KB / " + Math.round(free / 1024) + " KB"],
+    ["Esfera activa", canonical(q.text(14))],
+    ["Lista", entries.join("<br>") || "—"],
+    ["MTU de transferencia", m.num(2)],
+  ]);
+  return { d, q, m, free, count: entries.length };
+}
+
+function validateContainer(b) {
+  if (b.length < 44 || b.length > 1048576) throw new Error("Tamaño de esfera no admitido");
+  if (u32(b, 30) !== 0x5aa54321 || b[39] !== 4 || crc32(b, 44) !== u32(b, 40)) throw new Error("Cabecera o CRC de la esfera inválidos");
+  const n = u16(b, 37), end = 44 + n * 38; if (n < 1 || n > 4096 || end > b.length) throw new Error("Índice inválido");
+  let name = ""; for (let i = 0; i < 30 && b[i]; i++) name += String.fromCharCode(b[i]);
+  if (!/^[A-Za-z0-9_@-]{1,29}$/.test(name)) throw new Error("Nombre de esfera no admitido");
+  return { name, count: n };
+}
+
+async function install() {
+  const data = fileData, filename = fileName + ".bin";
+  const { q, m, free, count } = await diagnose();
+  if (q.num(15) !== 4) throw new Error("El reloj no usa compresión LZ4 (4)");
+  const dup = q.bytes(10).some(e => canonical(proto(e).text(4)) === fileName);
+  if (dup && !confirm("Ya hay una esfera llamada " + fileName + " en el reloj. ¿Sobrescribirla? (experimental)")) throw new Error("Instalación cancelada: ya existe una esfera con ese nombre");
+  if (dup) log("Sobrescribiendo " + fileName + " (experimental)");
+  if (!dup && q.num(18) <= count) throw new Error("No quedan huecos de esfera: borra una desde la app");
+  const need = Math.ceil(data.length / 65536) * 65536;
+  if (free < need) throw new Error("Espacio insuficiente: hacen falta " + need + " B y hay " + free);
+  if (m.num(2) < 40) throw new Error("MTU de transferencia no admitida");
+  const chunk = Math.min(180, m.num(2) - 5);
+  log("Tamaño " + data.length + " B, bloques de " + chunk + " B");
+
+  let lastAck = null; const committed = new Map();
+  const ackWait = (opcode, block, offset, crc) => waitFor(v => {
+    if (v[0] < 0xd1 || v[0] > 0xd4) return null;
+    if (lastAck && toHex(lastAck) === toHex(v)) return null;
+    if (v[0] !== opcode) return null;
+    if (opcode === 0xd2 && v.length === 11 && v[2] === 0) { const k = committed.get(u32(v, 3)); if (k !== undefined && u32(v, 7) === k) return null; }
+    if (![3, 7, 11].includes(v.length) || v[2] !== 0) throw new Error("El reloj rechazó la transferencia (" + toHex(v) + ")");
+    if (block && (v.length !== 11 || u32(v, 3) !== offset || u32(v, 7) !== crc)) throw new Error("Desajuste de posición o checksum (" + toHex(v) + ")");
+    lastAck = v.slice(); return true;
+  }, 15000, "ack " + opcode.toString(16));
+
+  // D1 start
+  const nameBytes = new TextEncoder().encode(filename + "\0");
+  const start = new Uint8Array(11 + nameBytes.length); start[0] = 0xd1;
+  new DataView(start.buffer).setUint32(2, data.length, true); new DataView(start.buffer).setUint32(6, data.length, true); start[10] = 1; start.set(nameBytes, 11);
+  let w = ackWait(0xd1, false); await send(start); await w;
+
+  // D2 blocks
+  let offset = 0, crc = 0; $("prog").max = data.length;
+  while (offset < data.length) {
+    const size = Math.min(chunk, data.length - offset), sentOffset = offset + size, sentCrc = crc16(data, offset, size, crc);
+    const pkt = new Uint8Array(size + 2); pkt[0] = 0xd2; pkt.set(data.subarray(offset, offset + size), 2);
+    w = ackWait(0xd2, true, sentOffset, sentCrc); await chW.writeValueWithResponse(pkt); await w;
+    offset = sentOffset; crc = sentCrc; committed.set(offset, crc); $("prog").value = offset;
+    status("Enviando… " + Math.round(100 * offset / data.length) + "%");
+  }
+  // D4 end
+  const end = new Uint8Array(7); end[0] = 0xd4; new DataView(end.buffer).setUint32(3, crc, true);
+  w = ackWait(0xd4, false); await send(end); await w;
+  log("Transferencia aceptada. Verificando…");
+  await new Promise(r => setTimeout(r, 1500));
+  const v = await inquiry("dial");
+  const present = v.bytes(10).some(e => canonical(proto(e).text(4)) === fileName);
+  const active = canonical(v.text(14)) === fileName;
+  log("Presente: " + present + " · activa: " + active);
+  return { present, active };
+}
+
+function refresh() {
+  const on = !!chW && !busy;
+  $("btnDiag").disabled = !on;
+  $("btnInstall").disabled = !(on && fileData && $("chk").checked);
+}
+async function guard(fn) {
+  if (busy) return; busy = true; refresh();
+  try { await fn(); } catch (e) { status("Error: " + e.message, "bad"); log("ERROR " + e.message); }
+  busy = false; refresh();
+}
+
+$("support").innerHTML = navigator.bluetooth
+  ? '<div class="row"><span>Bluetooth web</span><span class="ok">disponible</span></div>'
+  : '<div class="row"><span>Bluetooth web</span><span class="bad">no disponible en este navegador o contexto</span></div>';
+$("btnConnect").disabled = !navigator.bluetooth;
+
+$("btnConnect").onclick = () => guard(async () => {
+  status("Buscando…");
+  device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SVC] });
+  log("Dispositivo: " + device.name);
+  device.addEventListener("gattserverdisconnected", () => { chW = chN = null; status("Desconectado", "warn"); log("Desconectado"); refresh(); });
+  const gatt = await device.gatt.connect();
+  const svc = await gatt.getPrimaryService(SVC);
+  chW = await svc.getCharacteristic(CH_WRITE); chN = await svc.getCharacteristic(CH_NOTIFY);
+  chN.addEventListener("characteristicvaluechanged", onNotify);
+  await chN.startNotifications();
+  status("Conectado a " + device.name, "ok");
+});
+$("btnDiag").onclick = () => guard(async () => { status("Leyendo…"); await diagnose(); status("Diagnóstico leído", "ok"); });
+$("file").onchange = async ev => {
+  fileData = null; $("fileinfo").innerHTML = "";
+  const f = ev.target.files[0]; if (!f) return refresh();
+  try {
+    const b = new Uint8Array(await f.arrayBuffer()); const c = validateContainer(b);
+    fileData = b; fileName = c.name;
+    rows($("fileinfo"), [["Esfera", c.name], ["Recursos", c.count], ["Tamaño", b.length + " B"], ["CRC", "válido", "ok"]]);
+  } catch (e) { rows($("fileinfo"), [["Archivo", e.message, "bad"]]); }
+  refresh();
+};
+$("chk").onchange = refresh;
+$("btnInstall").onclick = () => guard(async () => {
+  status("Instalando…"); const r = await install();
+  status(r.present ? (r.active ? "Instalada y activa" : "Instalada (no activa)") : "El reloj no lista la esfera", r.present ? "ok" : "bad");
+});
+$("btnCopy").onclick = async () => { try { await navigator.clipboard.writeText($("log").value); status("Registro copiado", "ok"); } catch (e) { $("log").select(); } };
+</script>
+</body>
+</html>
